@@ -7,10 +7,21 @@ Este guia prepara o banco local usado pelo agente. Ele assume que Python 3.11+, 
 Crie o arquivo local de configuracao a partir do exemplo versionado:
 
 ```bash
-cp .env.example .env
+test -e .env || cp .env.example .env
 ```
 
 Revise `.env` antes de continuar. Para uma instalacao local, os valores padrao do banco funcionam sem alteracao. Configure `AWS_PROFILE` ou as credenciais AWS equivalentes e, quando necessario, ajuste `AWS_REGION`, `BEDROCK_MODEL_ID` e `EMBEDDING_MODEL_ID`.
+
+O modelo padrao continua sendo Claude Haiku 4.5. Opcionalmente, para usar
+Claude Sonnet 4.6 como padrao nas consultas, configure:
+
+```dotenv
+BEDROCK_MODEL_ID=us.anthropic.claude-sonnet-4-6
+```
+
+O acesso depende das permissoes e disponibilidade da conta AWS. A API e o
+CLI tambem permitem escolher o modelo por consulta; consulte
+[modelos e precos](docs/uso-api.md#modelos-e-preços).
 
 O `.env` nao deve ser commitado: ele pode conter credenciais e configuracoes da maquina. O `.env.example` e seguro para versionamento e documenta apenas valores de desenvolvimento.
 
@@ -21,7 +32,7 @@ docker compose up -d
 docker compose ps
 ```
 
-O servico `pgvector` usa a imagem `pgvector/pgvector:pg16`, persiste seus dados no volume Docker `pgvector_data` e expoe a porta `5432` por padrao. Defina `POSTGRES_PORT` no `.env` para usar outra porta. Na primeira inicializacao de um volume novo, [docker/init-pgvector.sql](docker/init-pgvector.sql) cria a extensao `vector`.
+O servico `pgvector` usa a imagem `pgvector/pgvector:pg16`, persiste seus dados no volume Docker `pgvector_data` e expoe a porta `5432` somente em `127.0.0.1` por padrao. Defina `POSTGRES_PORT` no `.env` para usar outra porta. Na primeira inicializacao de um volume novo, [docker/init-pgvector.sql](docker/init-pgvector.sql) cria a extensao `vector`. A restricao de rede nao criptografa a conexao com o banco.
 
 Espere o estado do servico ficar `healthy` e valide a extensao:
 
@@ -56,27 +67,96 @@ CHUNK_OVERLAP=300
 
 O overlap deve ser menor que o tamanho do chunk. O carregamento agrupa as unidades estruturais adjacentes do Docling antes da divisao final, para que esses parametros tambem tenham efeito quando o documento contiver muitos paragrafos curtos.
 
-## 5. Indexar e consultar documentos
+## 5. Uploads e API
 
-Para substituir os chunks dos arquivos configurados, sem afetar outras origens
-já presentes no banco, execute:
+Os arquivos enviados ficam no diretorio `UPLOAD_DIR` (padrao `data/uploads`). Ajuste o limite por arquivo se necessario:
 
-```bash
-uv run src/my_agent/my_rag.py --reindex
+```dotenv
+UPLOAD_DIR=data/uploads
+MAX_UPLOAD_SIZE_BYTES=26214400
 ```
 
-Para remover todos os embeddings atuais e reconstruir a base somente com os
-arquivos configurados, execute:
+Depois de aplicar as migracoes, inicie o servidor local:
 
 ```bash
-uv run src/my_agent/my_rag.py --reset-and-index
+uv run uvicorn my_agent.api:app --reload
 ```
 
-O segundo comando e destrutivo e deve ser usado apenas quando uma limpeza total for desejada. Para consultar a base sem reindexar, execute:
+Ou execute API e banco em containers como explicado a seguir.
+
+Configure o Cognito conforme [autenticação](docs/autenticacao.md). Abra `http://127.0.0.1:8000/docs`, clique em Authorize e forneça o access token para gerenciar e consultar seus documentos.
+
+O upload indexa durante a requisição, sem fila. Use rede privada/proxy, armazenamento protegido e timeouts adequados; há detalhes e limites de segurança na documentação.
+
+## API e banco com Docker Compose
+
+Requer Docker Compose 2.24 ou superior. A partir da raiz, revise `.env` sem
+sobrescrevê-lo. Configure Cognito, região e credenciais Bedrock; então:
 
 ```bash
-uv run src/my_agent/my_rag.py
+docker compose --profile api up -d --build
+docker compose --profile api ps
+docker compose --profile api logs api
 ```
+
+O build instala as dependências fixadas em `uv.lock`, incluindo Docling e
+PyTorch; pode demorar e usar vários gigabytes. A API fica em
+`http://127.0.0.1:8000/docs` (`API_PORT` altera a porta do host). O banco e a
+API ficam publicados apenas em localhost. O fluxo existente
+`docker compose up -d` continua iniciando somente `pgvector`.
+O processamento de documentos pelo Docling pode baixar modelos no primeiro
+uso e requer acesso à rede; o cache não é persistido entre recriações.
+
+O Compose usa o `.env` para configurar o serviço, sem copiá-lo para a imagem.
+`POSTGRES_USER`, `POSTGRES_PASSWORD` e `POSTGRES_DB` devem coincidir para os
+dois serviços. No container, `POSTGRES_HOST=pgvector` e `POSTGRES_PORT=5432`
+são impostos pelo Compose; `POSTGRES_PORT` no `.env` altera somente a porta
+publicada no host, usada pela API local. Credenciais de inicialização do
+PostgreSQL só são aplicadas quando o volume é criado; alterar o `.env` depois
+não altera usuários, senhas ou banco existentes.
+Atualmente a aplicação monta a URL do banco sem escapar os componentes; use
+credenciais sem caracteres reservados de URL, como `@`, `:`, `/` e `%`.
+
+O serviço espera o banco ficar saudável, executa `alembic upgrade head` e só
+então inicia a API. Em falha da migração, consulte os logs: a API não inicia.
+Faça backup antes de atualizar e não inicie múltiplas réplicas concorrentes
+enquanto elas puderem migrar o mesmo banco. O healthcheck do PostgreSQL não
+garante que as migrações ou credenciais estejam corretas.
+
+`UPLOAD_DIR` no `.env` é um caminho no host (relativo à raiz do projeto ou
+absoluto), montado em `/app/data/uploads` no container; o padrão é
+`data/uploads`. Mantenha esse diretório protegido, gravável e fora do Git, mesmo
+ao personalizá-lo. Os uploads sobrevivem à recriação do container; o banco
+persiste no volume `pgvector_data`. Faça backup dos dois em conjunto. O
+processo da API no container roda como root e pode criar arquivos de propriedade
+de root no host; ajuste a política de acesso conforme necessário. Caminhos
+absolutos dos arquivos são registrados no banco: alternar entre API local e
+container ou mudar o caminho interno pode impedir a exclusão de arquivos
+anteriores. Preserve o modo e os caminhos ou planeje uma migração de dados.
+Não use `docker compose down -v` se precisar preservar o banco.
+
+### Credenciais AWS no container
+
+Use uma identidade com acesso Bedrock. Credenciais temporárias exportadas no
+shell (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) ou
+fornecidas no `.env` são repassadas ao container; recrie o serviço após
+renová-las. Variáveis são visíveis a administradores do Docker; não as coloque
+no código ou na imagem. Credenciais via IAM role também dependem da
+disponibilidade do provedor de credenciais dentro do ambiente do container.
+
+Para usar um perfil local, faça login/renove as credenciais no host, configure
+`AWS_PROFILE` no `.env` e monte a pasta AWS somente para leitura:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.aws.yml --profile api up -d --build
+```
+
+O arquivo adicional monta `~/.aws`; `AWS_SHARED_CREDENTIALS_DIR` pode apontar
+para outra pasta existente no host. Renove sessões SSO no host. Perfis que usam
+`credential_process`, arquivos externos ou ferramentas instaladas apenas no
+host podem não funcionar no container. Consulte
+[configuração](docs/configuracao.md#aws-bedrock) e
+[autenticação](docs/autenticacao.md).
 
 Ao alterar o modelo ORM em [src/my_agent/db_control.py](src/my_agent/db_control.py), por exemplo ao incluir colunas ou alterar `EMBEDDING_DIM`, gere uma nova revisao e revise o arquivo antes de aplica-la:
 

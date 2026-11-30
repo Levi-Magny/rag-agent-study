@@ -31,11 +31,24 @@ dependencies = [
     "torch>=2.14.0",
     "torchvision>=0.29.0",
     "alembic>=1.13.0",
+    "fastapi>=0.115.0",
+    "python-multipart>=0.0.20",
+    "uvicorn[standard]>=0.34.0",
+    "openpyxl>=3.1.5",
+    "xlrd>=2.0.1",
+    "pyjwt[crypto]>=2.10.1",
 ]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.0",
     "pytest>=8.0.0",
+]
+docs = [
+    "furo>=2024.8.6",
+    "myst-parser>=4.0.0",
+    "sphinx>=8.0.0",
+    "sphinx-copybutton>=0.5.2",
 ]
 
 [project.scripts]

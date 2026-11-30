@@ -1,4 +1,5 @@
 .venv/
+data/uploads/
 __pycache__/
 *.pyc
 *.pyo
@@ -10,3 +11,6 @@ __pycache__/
 .env
 *.env
 !/.env.example
+
+# Generated Sphinx documentation
+docs/_build/

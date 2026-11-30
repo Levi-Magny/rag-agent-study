@@ -1,0 +1,9 @@
+services:
+  api:
+    volumes:
+      - type: bind
+        source: ${AWS_SHARED_CREDENTIALS_DIR:-${HOME}/.aws}
+        target: /root/.aws
+        read_only: true
+        bind:
+          create_host_path: false

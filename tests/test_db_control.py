@@ -7,6 +7,7 @@ from sqlalchemy.dialects import postgresql
 
 from my_agent.db_control import (
     EmbeddingRow,
+    _owner_filter,
     _normalize_sections,
     _section_filter,
     _sanitize_metadata,
@@ -75,3 +76,10 @@ def test_section_filter_uses_section_and_docling_headings_with_or_semantics():
         metadata_key in compiled.params.values()
         for metadata_key in ["section", "dl_meta", "headings"]
     )
+
+
+def test_owned_filter_requires_current_format():
+    statement = select(EmbeddingRow).where(_owner_filter('["issuer","sub"]'))
+    compiled = statement.compile(dialect=postgresql.dialect())
+    assert "owner_format" in str(compiled)
+    assert "cognito-issuer-sub-v1" in compiled.params.values()

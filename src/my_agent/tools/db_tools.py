@@ -5,7 +5,9 @@ from my_agent.db_control import EmbeddingDBControl
 from my_agent.tools.base import Tool
 
 
-def create_search_by_sections_tool(db_control: EmbeddingDBControl) -> Tool:
+def create_search_by_sections_tool(
+    db_control: EmbeddingDBControl, *, user_id: str | None = None
+) -> Tool:
     """Create a tool that searches document chunks by section or heading titles.
 
     Args:
@@ -22,12 +24,17 @@ def create_search_by_sections_tool(db_control: EmbeddingDBControl) -> Tool:
             return "No section specified."
 
         try:
-            docs = db_control.get_chunks_by_sections(sections)
-        except Exception as exc:
-            return f"Error searching sections in the database: {exc}"
+            if user_id is None:
+                docs = db_control.get_chunks_by_sections(sections)
+            else:
+                docs = db_control.get_chunks_by_sections(
+                    sections, user_id=user_id
+                )
+        except Exception:
+            return "Error searching sections in the database."
 
         if not docs:
-            return f"No chunks found for sections: {', '.join(sections)}"
+            return f"Nenhum trecho encontrado para as seções: {', '.join(sections)}"
 
         formatted_chunks = []
         for doc in docs:
@@ -35,7 +42,7 @@ def create_search_by_sections_tool(db_control: EmbeddingDBControl) -> Tool:
             page_no = doc.metadata.get("dl_meta", {}).get("origin", {}).get("page_no", "N/A")
             headings = doc.metadata.get("dl_meta", {}).get("headings", doc.metadata.get("section", "N/A"))
             formatted_chunks.append(
-                f"--- Chunk (File: {filename} | Page: {page_no} | Section: {headings}) ---\n"
+                f"--- Chunk (File: {filename} | Página: {page_no} | Section: {headings}) ---\n"
                 f"{doc.page_content}"
             )
 

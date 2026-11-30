@@ -5,6 +5,7 @@ while pgvector provides support for vector embeddings.
 """
 import hashlib
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,13 +15,15 @@ from langchain_core.embeddings import Embeddings
 from pgvector.sqlalchemy import Vector
 # SQLAlchemy and pgvector imports for ORM and vector support.
 from sqlalchemy import Integer, String, Text, UniqueConstraint, create_engine, func, or_, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from my_agent.config import get_settings
 
 # Must match the output dimension of the embedding model in use (e.g. Titan v2 default is 1024).
 EMBEDDING_DIM = get_settings().embedding_dim
+logger = logging.getLogger(__name__)
+OWNER_FORMAT = "cognito-issuer-sub-v1"
 
 
 def _sanitize_metadata(metadata: dict) -> dict:
@@ -79,12 +82,23 @@ class EmbeddingRow(Base):
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     source_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    user_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    owner_format: Mapped[str | None] = mapped_column(String, nullable=True)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     chunk_content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIM), nullable=False)
     # Attribute renamed to avoid clashing with SQLAlchemy's reserved `Base.metadata`.
     row_metadata: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
     model_used: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class UserInstructionRow(Base):
+    """Persistent instruction belonging to one authenticated user."""
+
+    __tablename__ = "user_instructions"
+
+    user_id: Mapped[str] = mapped_column(String, primary_key=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 def _section_filter(sections: list[str]):
@@ -100,6 +114,16 @@ def _section_filter(sections: list[str]):
     return or_(*filters)
 
 
+def _owner_filter(user_id: str | None):
+    """Exclude old subject-only owner rows, even on identifier collisions."""
+    if user_id is None:
+        return EmbeddingRow.user_id.is_(None)
+    return (
+        (EmbeddingRow.user_id == user_id)
+        & (EmbeddingRow.owner_format == OWNER_FORMAT)
+    )
+
+
 @dataclass
 class EmbeddingDBControl:
     """Manage embeddings storage and retrieval in a pgvector-backed `embeddings` table."""
@@ -113,7 +137,36 @@ class EmbeddingDBControl:
         # `alembic upgrade head` before using this class against a fresh database.
         self.engine = create_engine(self.connection)
 
-    def add_documents(self, documents: list[Document]) -> list[str]:
+    def get_user_instruction(self, user_id: str) -> str | None:
+        """Return the authenticated user's instruction, if present."""
+        with Session(self.engine) as session:
+            row = session.get(UserInstructionRow, user_id)
+            return row.content if row is not None else None
+
+    def set_user_instruction(self, user_id: str, content: str) -> None:
+        """Atomically create or replace an authenticated user's instruction."""
+        statement = insert(UserInstructionRow).values(
+            user_id=user_id, content=content
+        )
+        statement = statement.on_conflict_do_update(
+            index_elements=[UserInstructionRow.user_id],
+            set_={"content": statement.excluded.content},
+        )
+        with Session(self.engine) as session:
+            session.execute(statement)
+            session.commit()
+
+    def delete_user_instruction(self, user_id: str) -> None:
+        """Remove an authenticated user's instruction if it exists."""
+        with Session(self.engine) as session:
+            session.query(UserInstructionRow).filter(
+                UserInstructionRow.user_id == user_id
+            ).delete(synchronize_session=False)
+            session.commit()
+
+    def add_documents(
+        self, documents: list[Document], *, user_id: str | None = None
+    ) -> list[str]:
         """Embed and store a standalone batch of documents in the `embeddings` table.
 
         Args:
@@ -129,6 +182,8 @@ class EmbeddingDBControl:
         batch_source_id = f"manual:{uuid.uuid4()}"
         rows = [
             EmbeddingRow(
+                user_id=user_id,
+                owner_format=OWNER_FORMAT if user_id is not None else None,
                 source_id=batch_source_id,
                 chunk_index=chunk_index,
                 chunk_content=doc.page_content,
@@ -143,7 +198,10 @@ class EmbeddingDBControl:
             session.commit()
             return [row.id for row in rows]
 
-    def replace_document(self, source_path: str | Path, documents: list[Document]) -> list[str]:
+    def replace_document(
+        self, source_path: str | Path, documents: list[Document],
+        *, user_id: str | None = None,
+    ) -> list[str]:
         """Atomically replace every stored chunk associated with one source file.
 
         Embeddings are generated before the database transaction so an embedding
@@ -175,6 +233,8 @@ class EmbeddingDBControl:
             }
             rows.append(
                 EmbeddingRow(
+                    user_id=user_id,
+                    owner_format=OWNER_FORMAT if user_id is not None else None,
                     source_id=source_id,
                     chunk_index=chunk_index,
                     chunk_content=document.page_content,
@@ -186,7 +246,10 @@ class EmbeddingDBControl:
         # Delete existing rows for the source and insert the new ones in a transaction.
         with Session(self.engine) as session:
             with session.begin():
-                session.query(EmbeddingRow).filter(EmbeddingRow.source_id == source_id).delete(
+                session.query(EmbeddingRow).filter(
+                    EmbeddingRow.source_id == source_id,
+                    _owner_filter(user_id),
+                ).delete(
                     synchronize_session=False
                 )
                 session.add_all(rows)
@@ -195,21 +258,25 @@ class EmbeddingDBControl:
         return row_ids
 
     def delete_all_documents(self) -> int:
-        """Delete every stored embedding and return the number of deleted rows.
+        """Delete all embeddings, including API-owned rows, and return count.
 
         This operation is intentionally separate from document replacement. Use
-        it only for an explicit full reindex, as it removes every source.
+        it only for an explicit full reindex of the entire database.
 
         Returns:
             int: The number of deleted embedding rows.
 
         """
         with Session(self.engine) as session:
-            deleted_count = session.query(EmbeddingRow).delete(synchronize_session=False)
+            deleted_count = session.query(EmbeddingRow).delete(
+                synchronize_session=False
+            )
             session.commit()
         return deleted_count
 
-    def get_chunks_by_sections(self, sections: str | list[str]) -> list[Document]:
+    def get_chunks_by_sections(
+        self, sections: str | list[str], *, user_id: str | None = None
+    ) -> list[Document]:
         """Return chunks containing any requested heading in their metadata.
 
         Both the normalized ``section`` metadata and Docling's original
@@ -231,6 +298,7 @@ class EmbeddingDBControl:
             rows = (
                 session.query(EmbeddingRow)
                 .filter(_section_filter(normalized_sections))
+                .filter(_owner_filter(user_id))
                 .order_by(EmbeddingRow.source_id, EmbeddingRow.chunk_index)
                 .all()
             )
@@ -242,7 +310,9 @@ class EmbeddingDBControl:
                 for row in rows
             ]
 
-    def similarity_search(self, query: str, k: int = 7) -> list[Document]:
+    def similarity_search(
+        self, query: str, k: int = 7, *, user_id: str | None = None
+    ) -> list[Document]:
         """Search for the k most similar rows to the query, by cosine distance.
 
         Args:
@@ -257,6 +327,7 @@ class EmbeddingDBControl:
         with Session(self.engine) as session:
             rows = (
                 session.query(EmbeddingRow)
+                .filter(_owner_filter(user_id))
                 .order_by(EmbeddingRow.embedding.cosine_distance(query_vector))
                 .limit(k)
                 .all()
@@ -303,10 +374,16 @@ class EmbeddingDBControl:
                 "row_count": row_count,
                 "sample_row": sample_row,
             }
-        except Exception as exc:  # noqa: BLE001 - surface any connection/db error to the caller
+        except Exception as exc:  # noqa: BLE001 - report any connection/db error
+            # Exception messages may contain connection details, SQL, or query data.
+            # Record only the exception type; do not log its message or traceback.
+            logger.warning(
+                "Database health check failed (%s)",
+                type(exc).__name__,
+            )
             return {"connected": False, "error": str(exc)}
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, user_id: str | None = None) -> None:
         """Delete rows from the `embeddings` table by id.
 
         Args:
@@ -314,10 +391,14 @@ class EmbeddingDBControl:
 
         """
         with Session(self.engine) as session:
-            session.query(EmbeddingRow).filter(EmbeddingRow.id.in_(ids)).delete(synchronize_session=False)
+            session.query(EmbeddingRow).filter(
+                EmbeddingRow.id.in_(ids), _owner_filter(user_id)
+            ).delete(synchronize_session=False)
             session.commit()
 
-    def get_chunks_by_source(self, source_path: str | Path) -> list[Document]:
+    def get_chunks_by_source(
+        self, source_path: str | Path, *, user_id: str | None = None
+    ) -> list[Document]:
         """Retrieve document chunks from the database by their source file path.
 
         Args:
@@ -333,6 +414,7 @@ class EmbeddingDBControl:
             rows = (
                 session.query(EmbeddingRow)
                 .filter(EmbeddingRow.source_id == source_id)
+                .filter(_owner_filter(user_id))
                 .order_by(EmbeddingRow.chunk_index)
                 .all()
             )
@@ -348,3 +430,56 @@ class EmbeddingDBControl:
             )
             for row in rows
         ]
+
+    def list_documents(
+        self, *, user_id: str | None = None
+    ) -> list[dict[str, str | int]]:
+        """List indexed source files and their chunk counts."""
+        with Session(self.engine) as session:
+            rows = (
+                session.query(
+                    EmbeddingRow.source_id,
+                    func.count(EmbeddingRow.id),
+                    func.min(EmbeddingRow.row_metadata["_filename"].as_string()),
+                )
+                .filter(_owner_filter(user_id))
+                .group_by(EmbeddingRow.source_id)
+                .order_by(EmbeddingRow.source_id)
+                .all()
+            )
+        return [
+            {
+                "id": source_id,
+                "filename": filename or "Unknown file",
+                "chunk_count": chunk_count,
+                "status": "indexed",
+            }
+            for source_id, chunk_count, filename in rows
+        ]
+
+    def get_document_storage_path(
+        self, source_id: str, *, user_id: str | None = None
+    ) -> str | None:
+        """Return the stored path for one indexed document, if available."""
+        with Session(self.engine) as session:
+            row = (
+                session.query(EmbeddingRow.row_metadata["_source_path"].as_string())
+                .filter(EmbeddingRow.source_id == source_id)
+                .filter(_owner_filter(user_id))
+                .first()
+            )
+        return row[0] if row else None
+
+    def delete_document(
+        self, source_id: str, *, user_id: str | None = None
+    ) -> bool:
+        """Delete all indexed chunks for one source and report whether it existed."""
+        with Session(self.engine) as session:
+            with session.begin():
+                deleted_count = (
+                    session.query(EmbeddingRow)
+                    .filter(EmbeddingRow.source_id == source_id)
+                    .filter(_owner_filter(user_id))
+                    .delete(synchronize_session=False)
+                )
+        return deleted_count > 0
